@@ -1,12 +1,20 @@
 from flask import Flask, render_template, request, redirect, url_for, session
 import random
+import mysql.connector
 
+# ------------------- FLASK SETUP -------------------
 app = Flask(__name__)
 app.secret_key = "secret123"
 
-# Temporary in-memory storage
-users = {}
-event_history = {}
+# ------------------- DATABASE CONNECTION -------------------
+conn = mysql.connector.connect(
+    host="localhost",
+    user="root",              # your MySQL username
+    password="admin@123",  # replace with your MySQL password
+    database="event_management"
+)
+cursor = conn.cursor(dictionary=True)
+print("✅ Connected to MySQL database successfully!")
 
 
 # ------------------- HOME -------------------
@@ -25,13 +33,20 @@ def signup():
         confirm = request.form['confirm']
 
         if password != confirm:
-            return "Passwords do not match!"
+            return "⚠️ Passwords do not match!"
 
-        if email in users:
-            return "User already exists! Please login."
+        # Check if user already exists
+        cursor.execute("SELECT * FROM users WHERE email = %s", (email,))
+        user = cursor.fetchone()
+        if user:
+            return "⚠️ User already exists! Please login."
 
-        users[email] = {"name": name, "password": password}
-        event_history[email] = []
+        # Insert new user
+        cursor.execute(
+            "INSERT INTO users (name, email, password) VALUES (%s, %s, %s)",
+            (name, email, password)
+        )
+        conn.commit()
         return redirect(url_for('login'))
 
     return render_template('signup.html')
@@ -45,11 +60,13 @@ def login():
     if request.method == 'POST':
         email = request.form['email']
         password = request.form['password']
-        user = users.get(email)
+
+        cursor.execute("SELECT * FROM users WHERE email = %s", (email,))
+        user = cursor.fetchone()
 
         if user:
-            if user["password"] == password:
-                session['user'] = {"email": email, "name": user['name']}
+            if user['password'] == password:
+                session['user'] = {"email": user['email'], "name": user['name']}
                 return redirect(url_for('predict'))
             else:
                 message = "❌ Wrong password. Please try again."
@@ -73,10 +90,10 @@ def predict():
         return redirect(url_for('login'))
 
     user_email = session['user']['email']
-    user_name = users[user_email]['name']  # ✅ Always get latest name
+    user_name = session['user']['name']
 
     if request.method == 'POST':
-        event_type = request.form['event_type']
+        event_name = request.form['event_type']
         location = request.form['location']
         guests = int(request.form['guests'])
         budget = float(request.form['budget'])
@@ -84,18 +101,15 @@ def predict():
         predicted_cost = round(budget * random.uniform(0.9, 1.1), 2)
         predicted_attendance = int(guests * random.uniform(0.85, 0.95))
 
-        event = {
-            "event_type": event_type,
-            "location": location,
-            "guests": guests,
-            "budget": budget,
-            "predicted_cost": predicted_cost,
-            "predicted_attendance": predicted_attendance
-        }
-        event_history[user_email].append(event)
+        # ✅ FIXED: match your MySQL 'events' table column names
+        cursor.execute("""
+            INSERT INTO events (event_name, location, description)
+            VALUES (%s, %s, %s)
+        """, (event_name, location, f"Predicted Cost: {predicted_cost}, Attendance: {predicted_attendance}"))
+        conn.commit()
 
         plan = f"""
-        <b>Event Type:</b> {event_type}<br>
+        <b>Event Type:</b> {event_name}<br>
         <b>Location:</b> {location}<br>
         <b>Suggested Plan:</b><br>
         - Book a medium-sized venue near {location}.<br>
@@ -106,8 +120,8 @@ def predict():
 
         return render_template(
             'result.html',
-            user=users[user_email]['name'],  # ✅ latest name
-            event_type=event_type,
+            user=user_name,
+            event_type=event_name,
             predicted_cost=predicted_cost,
             predicted_attendance=predicted_attendance,
             plan=plan
@@ -122,14 +136,15 @@ def profile():
     if 'user' not in session:
         return redirect(url_for('login'))
 
-    user_email = session['user']['email']
-    user_name = users[user_email]['name']
-    events = event_history.get(user_email, [])
+    user_name = session['user']['name']
+
+    cursor.execute("SELECT * FROM events")
+    events = cursor.fetchall()
 
     return render_template('profile.html', user_name=user_name, events=events)
 
 
-# ------------------- EDIT PROFILE PAGE -------------------
+# ------------------- EDIT PROFILE -------------------
 @app.route('/edit_profile', methods=['GET', 'POST'])
 def edit_profile():
     if 'user' not in session:
@@ -137,41 +152,41 @@ def edit_profile():
 
     user_email = session['user']['email']
     user_name = session['user']['name']
+    message = ""
 
     if request.method == 'POST':
         new_name = request.form.get('name')
         new_password = request.form.get('new_password')
         confirm_password = request.form.get('confirm_password')
 
-        message = ""
-
-        if new_name.strip() != "":
-            users[user_email]['name'] = new_name
+        if new_name.strip():
+            cursor.execute("UPDATE users SET name = %s WHERE email = %s", (new_name, user_email))
+            conn.commit()
             session['user']['name'] = new_name
             message += "✅ Name updated successfully! "
 
         if new_password:
             if new_password == confirm_password:
-                users[user_email]['password'] = new_password
+                cursor.execute("UPDATE users SET password = %s WHERE email = %s", (new_password, user_email))
+                conn.commit()
                 message += "🔐 Password updated successfully!"
             else:
                 message = "❌ Passwords do not match!"
 
         return render_template('edit_profile.html', user_name=session['user']['name'], message=message)
 
-    return render_template('edit_profile.html', user_name=user_name)
+    return render_template('edit_profile.html', user_name=user_name, message=message)
 
 
-# ------------------- FEEDBACK PAGE -------------------
+# ------------------- FEEDBACK -------------------
 @app.route('/feedback', methods=['GET', 'POST'])
 def feedback():
     if 'user' not in session:
         return redirect(url_for('login'))
 
-    user_email = session['user']['email']
-    user_name = users[user_email]['name']  # ✅ fetch updated name
-
+    user_name = session['user']['name']
     sentiment = None
+
     if request.method == 'POST':
         feedback_text = request.form['feedback'].lower()
 
@@ -185,16 +200,15 @@ def feedback():
     return render_template('feedback.html', sentiment=sentiment, user=user_name)
 
 
-# ------------------- CHATBOT PAGE -------------------
+# ------------------- CHATBOT -------------------
 @app.route('/chatbot', methods=['GET', 'POST'])
 def chatbot():
     if 'user' not in session:
         return redirect(url_for('login'))
 
-    user_email = session['user']['email']
-    user_name = users[user_email]['name']  # ✅ fetch latest name
-
+    user_name = session['user']['name']
     reply = None
+
     if request.method == 'POST':
         message = request.form['message'].lower()
 
@@ -216,7 +230,7 @@ def chatbot():
     return render_template('chatbot.html', reply=reply, user=user_name)
 
 
-# ------------------- CONTACT US PAGE -------------------
+# ------------------- CONTACT -------------------
 @app.route('/contact')
 def contact():
     if 'user' not in session:
